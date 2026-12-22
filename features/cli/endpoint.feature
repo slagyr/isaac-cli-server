@@ -108,6 +108,171 @@ Feature: /cli WebSocket endpoint
       | type   | data              | code |
       | stdout | #".*while away.*" |      |
 
+  @wip
+  Scenario: a reattach to a command that has printed nothing is acknowledged at once
+    The client holds what it wrote while detached until it knows the attach
+    worked; without the ack it would wait for the command's next output.
+    Given the cli-server handler with the fixture commands registered and grace window 200 ms
+    When a /cli client sends start with argv ["fx-block"]
+    And the /cli client disconnects
+    And a /cli client sends attach with the issued stream-id
+    Then the handler sends frames:
+      | type       | data | code |
+      | attach-ack |      |      |
+    When the /cli client disconnects
+    And the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: the attach-ack comes before the frames buffered while detached
+    Given the cli-server handler with the fixture commands registered and grace window 200 ms
+    When a /cli client sends start with argv ["fx-echo"]
+    And the /cli client disconnects
+    And the /cli client sends stdin "while away"
+    And a /cli client sends attach with the issued stream-id
+    Then the handler sends frames:
+      | type       | data              | code |
+      | attach-ack |                   |      |
+      | stdout     | #".*while away.*" |      |
+
+  @wip
+  Scenario: the grace window comes from config and start-ack advertises it
+    isaac remote retries every 250 ms for the advertised window, so a
+    reattach after a drop longer than the old 2 s still finds the command.
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:grace-ms 7000}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    Then the handler sends frames:
+      | type      | grace-ms |
+      | start-ack | 7000     |
+    When the /cli client disconnects
+    Then the server holds the detached command for 7000 ms
+    When the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: attach-ack advertises the grace window in force when the client reattaches
+    A grace change made while the command runs reaches the running isaac remote
+    at its next reattach, so its retry window for the next drop matches the
+    server's. An older isaac remote ignores the extra field.
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:grace-ms 7000}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And the server's live config changes to:
+      """
+      {:cli-server {:grace-ms 3000}}
+      """
+    And the /cli client disconnects
+    And a /cli client sends attach with the issued stream-id
+    Then the handler sends frames:
+      | type       | grace-ms |
+      | start-ack  | 7000     |
+      | attach-ack | 3000     |
+    When the /cli client disconnects
+    And the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: with no grace configured a detached command is held for 30 s
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And the /cli client disconnects
+    Then the server holds the detached command for 30000 ms
+    When the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: a grace change reaches a command that is already running
+    The window is read when the socket drops, not when the command starts.
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:grace-ms 7000}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And the server's live config changes to:
+      """
+      {:cli-server {:grace-ms 3000}}
+      """
+    And the /cli client disconnects
+    Then the server holds the detached command for 3000 ms
+    When the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: a zero grace window cancels the command as soon as its socket drops
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:grace-ms 0}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And the hosted command has started
+    And the /cli client disconnects
+    Then the hosted command is no longer running
+    And the hosted command's shutdown fn ran
+
+  @wip
+  Scenario: a negative grace window is treated as zero
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:grace-ms -5000}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And the hosted command has started
+    And the /cli client disconnects
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: past the detached-stream cap the oldest detached command is cancelled
+    A long grace window must not let abandoned commands pile up.
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:max-detached 2}}
+      """
+    When 3 more /cli clients each send start with argv ["fx-block"] and disconnect, one after another
+    Then only the command of client 1 was cancelled for the detached limit
+    And the cli log has entries matching:
+      | level | event                 | reason          |
+      | :info | :cli/command-finished | :detached-limit |
+    When the grace window elapses
+    Then the hosted command is no longer running
+
+  @wip
+  Scenario: an attached command does not count toward the detached-stream cap
+    Given the cli-server handler with the fixture commands registered
+    And the server's live config is:
+      """
+      {:cli-server {:max-detached 1}}
+      """
+    When a /cli client sends start with argv ["fx-block"]
+    And 1 more /cli clients each send start with argv ["fx-block"] and disconnect, one after another
+    Then no command was cancelled for the detached limit
+
+  @wip
+  Scenario: a cancelled command's last output leaves no stream entry behind
+    A cancelled command prints its InterruptedException on the way out. When
+    that lands after the stream is gone it must not bring the stream back.
+    Given the cli-server handler with the fixture commands registered and grace window 200 ms
+    When a /cli client sends start with argv ["fx-late"]
+    And the hosted command has started
+    And the /cli client disconnects
+    And the grace window elapses
+    Then the command's output after its cancel leaves no stream entry behind
+    And the hosted command is no longer running
+
   Scenario: a hosted command is logged with argv, timing, and exit code (isaac-qvhy)
     Given the cli-server handler with the fixture commands registered
     When a /cli client sends start with argv ["fx-exit","7"]
