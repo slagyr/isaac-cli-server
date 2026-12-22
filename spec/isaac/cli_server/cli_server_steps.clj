@@ -38,18 +38,31 @@
        vec))
 
 (defn- reset-handler-state! []
+  ;; extra clients (the detached-cap scenarios) are cancelled through their
+  ;; pending grace timers, which never fire on their own here
+  (doseq [task (vals (g/get :cli-server-grace-tasks))]
+    (try (task) (catch Exception _)))
+  (when-let [channel (g/get :cli-server-ws-channel)]
+    ;; grace 0: the last scenario's commands are cancelled now, not after the
+    ;; real default grace window (30 s) while the next scenario runs
+    (try
+      (binding [dispatch/*grace-period-ms* 0]
+        (dispatch/disconnect! channel))
+      (catch Exception _)))
   (log/set-output! :memory)
   (log/clear-entries!)
-  (when-let [channel (g/get :cli-server-ws-channel)]
-    (try
-      (dispatch/disconnect! channel)
-      (catch Exception _)))
+  (g/assoc! :cli-server-clock (atom 0))
   (g/assoc! :cli-server-basis-current? true)
   (g/assoc! :cli-server-channel-opts nil)
   (g/assoc! :cli-server-grace-period-ms nil)
   (g/assoc! :cli-server-grace-tasks {})
+  (g/assoc! :cli-server-grace-delays [])
   (g/assoc! :cli-server-disconnected? false)
   (g/assoc! :cli-server-shutdown-ran? (atom false))
+  (g/assoc! :cli-server-block-parked (promise))
+  (g/assoc! :cli-server-write-late (promise))
+  (g/assoc! :cli-server-late-printed (promise))
+  (g/assoc! :cli-server-client-streams [])
   (g/assoc! :cli-server-sent-frames (atom []))
   (g/assoc! :cli-server-ws-channel (Object.))
   (alter-var-root #'dispatch/*server-root* (constantly "/srv/isaac"))
@@ -84,7 +97,10 @@
   (install-handler!))
 
 (defn- register-fixture-commands! []
-  (let [shutdown-ran? (g/get :cli-server-shutdown-ran?)]
+  (let [shutdown-ran? (g/get :cli-server-shutdown-ran?)
+        parked        (g/get :cli-server-block-parked)
+        write-late    (g/get :cli-server-write-late)
+        late-printed  (g/get :cli-server-late-printed)]
     (registry/register! {:name "fx-echo"
                          :run-fn (fn [_]
                                    (loop []
@@ -109,7 +125,22 @@
     (registry/register! {:name "fx-block"
                          :run-fn (fn [_]
                                    (host/on-shutdown! #(reset! shutdown-ran? true))
+                                   (deliver parked true)
                                    (host/block-until-cancelled!)
+                                   0)})
+    ;; Wait for the test to release the final write after grace expiry returns.
+    (registry/register! {:name "fx-late"
+                         :run-fn (fn [_]
+                                   (deliver parked true)
+                                   (try
+                                     (host/block-until-cancelled!)
+                                     (catch InterruptedException _))
+                                   (loop []
+                                     (when (= ::interrupted (try (deref write-late 5000 false)
+                                                                 (catch InterruptedException _ ::interrupted)))
+                                       (recur)))
+                                   (binding [*out* *err*] (println "on my way out") (flush))
+                                   (deliver late-printed true)
                                    0)})
     (registry/register! {:name "fx-local" :local-only true :run-fn (constantly 0)})))
 
@@ -134,6 +165,7 @@
 
 (defn- schedule-grace-timeout! [delay-ms f]
   (let [token (Object.)]
+    (g/update! :cli-server-grace-delays (fnil conj []) delay-ms)
     (g/update! :cli-server-grace-tasks assoc token f)
     token))
 
@@ -141,14 +173,19 @@
   (g/update! :cli-server-grace-tasks dissoc token)
   nil)
 
+(defn- with-dispatch-bindings [f]
+  (let [clock (g/get :cli-server-clock)]
+    (binding [dispatch/*grace-period-ms*        (g/get :cli-server-grace-period-ms)
+              dispatch/*schedule-grace-timeout* schedule-grace-timeout!
+              dispatch/*cancel-grace-timeout*   cancel-grace-timeout!
+              dispatch/*now-ms*                 #(swap! clock inc)
+              dispatch/*basis-current?*         #(not (false? (g/get :cli-server-basis-current?)))]
+      (f))))
+
 (defn- send-client-line! [line]
   (let [on-receive (:on-receive (g/get :cli-server-channel-opts))]
     (g/should (fn? on-receive))
-    (binding [dispatch/*grace-period-ms*      (or (g/get :cli-server-grace-period-ms) dispatch/*grace-period-ms*)
-              dispatch/*schedule-grace-timeout* schedule-grace-timeout!
-              dispatch/*cancel-grace-timeout* cancel-grace-timeout!
-              dispatch/*basis-current?*        #(not (false? (g/get :cli-server-basis-current?)))]
-      (on-receive (g/get :cli-server-ws-channel) line))))
+    (with-dispatch-bindings #(on-receive (g/get :cli-server-ws-channel) line))))
 
 (defn server-basis-behind []
   (g/assoc! :cli-server-basis-current? false))
@@ -165,7 +202,13 @@
 
 (defn cli-client-sends-stdin [text]
   (if (g/get :cli-server-disconnected?)
-    (dispatch/-send-stdin! (:stream-id (first @(g/get :cli-server-sent-frames))) text)
+    (let [stream-id (:stream-id (first @(g/get :cli-server-sent-frames)))]
+      (dispatch/-send-stdin! stream-id text)
+      ;; In this fixture the detached command echoes the line. Wait for that
+      ;; write so an attach checks replay, not subsequent live delivery.
+      (let [buffered? #(seq (get-in @@#'dispatch/streams [stream-id :buffer]))]
+        (helper/await-condition buffered? 5000)
+        (g/should (buffered?))))
     (send-client-line! (json/generate-string {:type "stdin"
                                               :data (codec/base64-encode (.getBytes text))}))))
 
@@ -173,24 +216,16 @@
   (send-client-line! (json/generate-string {:type "stdin-close"})))
 
 (defn cli-client-attaches-to-issued-stream []
-  (let [stream-id (:stream-id (first @(g/get :cli-server-sent-frames)))
-        on-receive (:on-receive (g/get :cli-server-channel-opts))]
+  (let [stream-id (:stream-id (first @(g/get :cli-server-sent-frames)))]
     (g/assoc! :cli-server-ws-channel (Object.))
-    (binding [dispatch/*grace-period-ms*      (or (g/get :cli-server-grace-period-ms) dispatch/*grace-period-ms*)
-              dispatch/*schedule-grace-timeout* schedule-grace-timeout!
-              dispatch/*cancel-grace-timeout* cancel-grace-timeout!
-              dispatch/*basis-current?*        #(not (false? (g/get :cli-server-basis-current?)))]
-      (on-receive (g/get :cli-server-ws-channel)
-                  (json/generate-string {:type "attach" :stream-id stream-id})))))
+    (g/assoc! :cli-server-disconnected? false)
+    (send-client-line! (json/generate-string {:type "attach" :stream-id stream-id}))))
 
 (defn cli-client-disconnects []
   (let [on-close (:on-close (g/get :cli-server-channel-opts))]
     (g/should (fn? on-close))
     (g/assoc! :cli-server-disconnected? true)
-    (binding [dispatch/*grace-period-ms*      (or (g/get :cli-server-grace-period-ms) dispatch/*grace-period-ms*)
-              dispatch/*schedule-grace-timeout* schedule-grace-timeout!
-              dispatch/*cancel-grace-timeout* cancel-grace-timeout!]
-      (on-close (g/get :cli-server-ws-channel) 1000))))
+    (with-dispatch-bindings #(on-close (g/get :cli-server-ws-channel) 1000))))
 
 (defn- frame-type-expected? [expected-types frame]
   (contains? expected-types (:type frame)))
@@ -208,17 +243,59 @@
         entries        (->> (frames-for-matching)
                             (filter (partial frame-type-expected? expected-types))
                             vec)]
-    (match/match-entries table entries)))
+    (match/match-entries (if (contains? expected-types "attach-ack") (index-table table) table) entries)))
 
 (defn handler-sends-frames [table]
   (helper/await-condition #(empty? (:failures (handler-frame-result table))) 15000)
   (g/should= [] (:failures (handler-frame-result table))))
 
 (defn grace-window-elapses []
+  ;; Do not cancel fx-block before it registers its shutdown hook.
+  (deref (g/get :cli-server-block-parked) 5000 nil)
   (doseq [[token task] (g/get :cli-server-grace-tasks)]
     (when (= task (get (g/get :cli-server-grace-tasks) token))
       (g/update! :cli-server-grace-tasks dissoc token)
       (task))))
+
+(defn grace-window-scheduled-for [ms]
+  (g/should= [ms] (g/get :cli-server-grace-delays)))
+
+(defn- start-acked-ids []
+  (->> @(g/get :cli-server-sent-frames) (filter #(= "start-ack" (:type %))) (mapv :stream-id)))
+
+(defn clients-start-and-disconnect [n argv-text]
+  (when-not (g/get :cli-server-channel-opts)
+    (cli-server-handler))
+  (let [{:keys [on-receive on-close]} (g/get :cli-server-channel-opts)
+        before (count (start-acked-ids))]
+    (dotimes [_ n]
+      (let [channel (Object.)]
+        (with-dispatch-bindings
+          #(do (on-receive channel (json/generate-string {:type "start" :argv (parse-argv argv-text)}))
+               (on-close channel 1000)))))
+    (g/assoc! :cli-server-client-streams (subvec (start-acked-ids) before))))
+
+(defn- detached-limit-cancels []
+  (->> (log/get-entries)
+       (filter #(and (= :cli/command-finished (:event %)) (= :detached-limit (:reason %))))
+       (map :stream-id)
+       set))
+
+(defn only-client-cancelled-for-limit [n]
+  (let [id (nth (g/get :cli-server-client-streams) (dec n))]
+    (g/should= #{id} (detached-limit-cancels))))
+
+(defn none-cancelled-for-limit []
+  (g/should= #{} (detached-limit-cancels)))
+
+(defn hosted-command-started []
+  (g/should= true (deref (g/get :cli-server-block-parked) 5000 false)))
+
+(defn late-output-leaves-no-stream []
+  (let [stream-id (:stream-id (first @(g/get :cli-server-sent-frames)))]
+    (deliver (g/get :cli-server-write-late) true)
+    (g/should= true (deref (g/get :cli-server-late-printed) 5000 false))
+    (g/should= {} (select-keys @@#'dispatch/streams [stream-id]))))
 
 (defn hosted-command-running []
   (g/should (dispatch/task-running?)))
@@ -265,6 +342,14 @@
 (defwhen "the /cli client disconnects" isaac.cli-server.cli-server-steps/cli-client-disconnects)
 (defwhen "a /cli client sends attach with the issued stream-id" isaac.cli-server.cli-server-steps/cli-client-attaches-to-issued-stream)
 (defwhen "the grace window elapses" isaac.cli-server.cli-server-steps/grace-window-elapses)
+(defthen "the server holds the detached command for {ms:int} ms" isaac.cli-server.cli-server-steps/grace-window-scheduled-for)
+(defwhen "the server's live config changes to:" isaac.cli-server.cli-server-steps/server-live-config-is)
+(defwhen "the hosted command has started" isaac.cli-server.cli-server-steps/hosted-command-started)
+(defwhen "{n:int} more /cli clients each send start with argv {argv:string} and disconnect, one after another"
+  isaac.cli-server.cli-server-steps/clients-start-and-disconnect)
+(defthen "only the command of client {n:int} was cancelled for the detached limit" isaac.cli-server.cli-server-steps/only-client-cancelled-for-limit)
+(defthen "no command was cancelled for the detached limit" isaac.cli-server.cli-server-steps/none-cancelled-for-limit)
+(defthen "the command's output after its cancel leaves no stream entry behind" isaac.cli-server.cli-server-steps/late-output-leaves-no-stream)
 
 (defthen "the handler sends frames:" isaac.cli-server.cli-server-steps/handler-sends-frames)
 (defthen "the hosted command is still running" isaac.cli-server.cli-server-steps/hosted-command-running)

@@ -108,7 +108,6 @@ Feature: /cli WebSocket endpoint
       | type   | data              | code |
       | stdout | #".*while away.*" |      |
 
-  @wip
   Scenario: a reattach to a command that has printed nothing is acknowledged at once
     The client holds what it wrote while detached until it knows the attach
     worked; without the ack it would wait for the command's next output.
@@ -123,7 +122,6 @@ Feature: /cli WebSocket endpoint
     And the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: the attach-ack comes before the frames buffered while detached
     Given the cli-server handler with the fixture commands registered and grace window 200 ms
     When a /cli client sends start with argv ["fx-echo"]
@@ -135,7 +133,6 @@ Feature: /cli WebSocket endpoint
       | attach-ack |                   |      |
       | stdout     | #".*while away.*" |      |
 
-  @wip
   Scenario: the grace window comes from config and start-ack advertises it
     isaac remote retries every 250 ms for the advertised window, so a
     reattach after a drop longer than the old 2 s still finds the command.
@@ -153,7 +150,6 @@ Feature: /cli WebSocket endpoint
     When the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: attach-ack advertises the grace window in force when the client reattaches
     A grace change made while the command runs reaches the running isaac remote
     at its next reattach, so its retry window for the next drop matches the
@@ -178,7 +174,6 @@ Feature: /cli WebSocket endpoint
     And the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: with no grace configured a detached command is held for 30 s
     Given the cli-server handler with the fixture commands registered
     And the server's live config is:
@@ -191,7 +186,6 @@ Feature: /cli WebSocket endpoint
     When the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: a grace change reaches a command that is already running
     The window is read when the socket drops, not when the command starts.
     Given the cli-server handler with the fixture commands registered
@@ -209,7 +203,6 @@ Feature: /cli WebSocket endpoint
     When the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: a zero grace window cancels the command as soon as its socket drops
     Given the cli-server handler with the fixture commands registered
     And the server's live config is:
@@ -222,7 +215,6 @@ Feature: /cli WebSocket endpoint
     Then the hosted command is no longer running
     And the hosted command's shutdown fn ran
 
-  @wip
   Scenario: a negative grace window is treated as zero
     Given the cli-server handler with the fixture commands registered
     And the server's live config is:
@@ -234,7 +226,6 @@ Feature: /cli WebSocket endpoint
     And the /cli client disconnects
     Then the hosted command is no longer running
 
-  @wip
   Scenario: past the detached-stream cap the oldest detached command is cancelled
     A long grace window must not let abandoned commands pile up.
     Given the cli-server handler with the fixture commands registered
@@ -250,7 +241,6 @@ Feature: /cli WebSocket endpoint
     When the grace window elapses
     Then the hosted command is no longer running
 
-  @wip
   Scenario: an attached command does not count toward the detached-stream cap
     Given the cli-server handler with the fixture commands registered
     And the server's live config is:
@@ -261,7 +251,6 @@ Feature: /cli WebSocket endpoint
     And 1 more /cli clients each send start with argv ["fx-block"] and disconnect, one after another
     Then no command was cancelled for the detached limit
 
-  @wip
   Scenario: a cancelled command's last output leaves no stream entry behind
     A cancelled command prints its InterruptedException on the way out. When
     that lands after the stream is gone it must not bring the stream back.

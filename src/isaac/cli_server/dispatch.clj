@@ -15,7 +15,18 @@
 
 (def ^:dynamic *server-root* nil)
 (def ^:dynamic *stream-id-factory* #(str (UUID/randomUUID)))
-(def ^:dynamic *grace-period-ms* 2000)
+(def DEFAULT-GRACE-MS
+  "Default reconnect window in milliseconds; allows for Wi-Fi and VPN handoffs."
+  30000)
+(def DEFAULT-MAX-DETACHED
+  "Most detached streams the server holds at once (config:cli-server.max-detached).
+   Each holds a running command and every frame it printed since the drop; past
+   the cap the oldest detached stream is cancelled, so a long grace window
+   cannot pile up commands nobody will reattach to."
+  32)
+(def ^:dynamic *grace-period-ms*
+  "Overrides config and the default when bound (specs)."
+  nil)
 (def ^:dynamic *schedule-grace-timeout*
   (fn [delay-ms f]
     (future
@@ -36,6 +47,7 @@
 
 (defonce ^:private streams (atom {}))
 (defonce ^:private channel->stream-id (atom {}))
+(defonce ^:private detach-sequence (atom 0))
 
 (defn- b64-encode [^String s]
   (when (seq s)
@@ -196,68 +208,97 @@
     (*cancel-grace-timeout* task))
   (swap! streams update stream-id assoc :grace-task nil :grace-token nil))
 
-(defn- destroy-stream!
-  ([stream-id]
-   (destroy-stream! stream-id nil))
-  ([stream-id reason]
-   (when reason
-     (log-command-finished! stream-id :reason reason))
-   (when-let [{:keys [task host stdin-queue channel]} (stream-state stream-id)]
-     (try
-       (close-stdin-queue! stdin-queue)
-       (catch Exception _))
-     (try
-       (when task
-         (host/cancel! host)
-         (future-cancel task))
-       (catch Exception _))
-     (when channel
-       (unbind-channel! channel))
-     (swap! streams dissoc stream-id))))
-
-(defn- expire-grace! [stream-id token]
-  (let [{:keys [grace-token send! exited?]} (stream-state stream-id)]
-    (when (and (= token grace-token) (nil? send!))
-      (if exited?
-        (swap! streams dissoc stream-id)
-        (destroy-stream! stream-id :grace-window-expired)))))
-
-(defn- schedule-grace-expiry! [stream-id]
-  (let [delay-ms (long (max 0 (or *grace-period-ms* 0)))
-        token    (Object.)]
-    (if (zero? delay-ms)
-      (expire-grace! stream-id token)
-      (let [task (*schedule-grace-timeout* delay-ms #(expire-grace! stream-id token))]
-        (swap! streams assoc-in [stream-id :grace-token] token)
-        (swap! streams assoc-in [stream-id :grace-task] task)))))
-
-(defn- disconnect-stream! [stream-id]
-  (when-let [{:keys [channel exited?]} (stream-state stream-id)]
+(defn- remove-stream! [stream-id reason]
+  (when-let [{:keys [channel] :as stream} (stream-state stream-id)]
+    (when reason
+      (log-command-finished! stream-id :reason reason))
     (when channel
       (unbind-channel! channel))
-    (swap! streams update stream-id assoc :channel nil :send! nil :grace-task nil)
-    (if exited?
-      (swap! streams dissoc stream-id)
-      (do
-        (swap! streams assoc-in [stream-id :abandoned?] true)
-        (schedule-grace-expiry! stream-id)))))
+    (swap! streams dissoc stream-id)
+    stream))
 
-(defn- route-frame! [stream-id frame]
+(defn- cancel-execution! [{:keys [task host stdin-queue]}]
+  ;; Shutdown hooks can write to the stream or wait for the command thread.
+  ;; Run them after removing the stream and outside the stream-table lock.
+  (close-stdin-queue! stdin-queue)
+  (when task
+    (try
+      (host/cancel! host)
+      (catch Exception _)
+      (finally
+        (future-cancel task)))))
+
+(defn- expire-grace! [stream-id token]
+  (when-let [expired (locking streams
+                       (let [{:keys [grace-token send! exited?]} (stream-state stream-id)]
+                         (when (and (= token grace-token) (nil? send!))
+                           (remove-stream! stream-id (when-not exited? :grace-window-expired)))))]
+    (when-not (:exited? expired)
+      (cancel-execution! expired))))
+
+(defn- grace-ms [stream]
+  (long (max 0 (or *grace-period-ms*
+                   (some-> (:config stream) deref (get-in [:cli-server :grace-ms]))
+                   DEFAULT-GRACE-MS))))
+
+(defn- max-detached [stream]
+  (long (max 0 (or (some-> (:config stream) deref (get-in [:cli-server :max-detached]))
+                   DEFAULT-MAX-DETACHED))))
+
+(defn- evict-detached! [limit]
+  (let [detached (->> (vals @streams)
+                      (filter #(and (nil? (:send! %)) (not (:exited? %))))
+                      (sort-by (juxt :detached-at :detach-order)))]
+    (mapv (fn [{:keys [stream-id]}]
+            (clear-grace-token! stream-id)
+            (remove-stream! stream-id :detached-limit))
+          (take (- (count detached) limit) detached))))
+
+(defn- schedule-grace-expiry! [stream-id token delay-ms]
+  (let [task (*schedule-grace-timeout* delay-ms #(expire-grace! stream-id token))]
+    (locking streams
+      (when-let [stream (stream-state stream-id)]
+        (if (= token (:grace-token stream))
+          (swap! streams assoc-in [stream-id :grace-task] task)
+          (*cancel-grace-timeout* task))))))
+
+(defn- disconnect-stream! [stream-id {:keys [channel exited?] :as stream}]
+  (unbind-channel! channel)
+  (if exited?
+    (do (remove-stream! stream-id nil) nil)
+    (let [delay-ms (grace-ms stream)
+          token    (Object.)
+          limit    (max-detached stream)
+          expired  (when (zero? delay-ms) (remove-stream! stream-id :grace-window-expired))]
+      (when (pos? delay-ms)
+        (swap! streams update stream-id assoc
+               :channel nil :send! nil :abandoned? true :grace-token token
+               :detached-at (long (*now-ms*)) :detach-order (swap! detach-sequence inc)))
+      (let [evicted (evict-detached! limit)]
+        {:cancelled (cond-> evicted expired (conj expired))
+         :timer     (when (= token (:grace-token (stream-state stream-id))) [stream-id token delay-ms])}))))
+
+(defn- route-frame!
+  "A destroyed stream's command can still print on its way out (a cancel ends
+   it with an InterruptedException on stderr); that output goes nowhere rather
+   than recreating the stream as an entry nothing will ever remove."
+  [stream-id frame]
   (locking streams
-    (if (attached? stream-id)
-      (send-live-frame! stream-id frame)
-      (buffer-frame! stream-id frame))))
+    (cond
+      (attached? stream-id)     (send-live-frame! stream-id frame)
+      (stream-state stream-id)  (buffer-frame! stream-id frame))))
 
 (defn- command-timeout-ms [runtime]
   (some-> (:config runtime) deref (get-in [:cli-server :timeout-ms])))
 
 (defn- finish-task! [stream-id exit-code]
   (locking streams
-    (swap! streams assoc-in [stream-id :exited?] true)
-    (log-command-finished! stream-id :code exit-code)
-    (route-frame! stream-id {:type "exit" :code exit-code})
-    (when (attached? stream-id)
-      (swap! streams dissoc stream-id))))
+    (when (stream-state stream-id)
+      (swap! streams assoc-in [stream-id :exited?] true)
+      (log-command-finished! stream-id :code exit-code)
+      (route-frame! stream-id {:type "exit" :code exit-code})
+      (when (attached? stream-id)
+        (remove-stream! stream-id nil)))))
 
 (defn- await-task! [stream-id task cli-host runtime]
   (future
@@ -302,24 +343,27 @@
                        [:reason :abandoned-stream]))))))
 
 (defn- start-stream! [channel argv stdout-tty send!]
-  (when-let [existing-stream-id (stream-id-for-channel channel)]
-    (destroy-stream! existing-stream-id))
   (let [stream-id (*stream-id-factory*)
         runtime   (nexus/necho)
-        execution (start-hosted! stream-id argv stdout-tty)]
-    (swap! streams assoc stream-id (merge {:argv          (vec (or argv []))
-                                           :buffer       []
-                                           :channel      channel
-                                           :exited?      false
-                                           :grace-task   nil
-                                           :grace-token  nil
-                                           :send!        send!
-                                           :started-at-ms (now-ms)
-                                           :stream-id    stream-id}
-                                          execution))
-    (bind-channel! channel stream-id)
-    (log-command-started! stream-id argv)
-    (send-frame! send! {:type "start-ack" :stream-id stream-id})
+        execution (start-hosted! stream-id argv stdout-tty)
+        stream    (merge {:argv          (vec (or argv []))
+                          :buffer        []
+                          :channel       channel
+                          :config        (:config runtime)
+                          :exited?       false
+                          :send!         send!
+                          :started-at-ms (now-ms)
+                          :stream-id     stream-id}
+                         execution)
+        replaced  (locking streams
+                    (let [old (when-let [id (stream-id-for-channel channel)]
+                                (remove-stream! id nil))]
+                      (swap! streams assoc stream-id stream)
+                      (bind-channel! channel stream-id)
+                      (log-command-started! stream-id argv)
+                      old))]
+    (cancel-execution! replaced)
+    (send-frame! send! {:type "start-ack" :stream-id stream-id :grace-ms (grace-ms stream)})
     (when-let [gate (:start-gate execution)]
       (deliver gate true))
     (if-let [{:keys [stderr code]} (:refusal execution)]
@@ -331,15 +375,18 @@
 
 (defn- attach-stream! [channel stream-id send!]
   (locking streams
-    (if-let [{:keys [buffer exited?]} (stream-state stream-id)]
+    (if-let [{:keys [buffer exited?] previous :channel :as stream} (stream-state stream-id)]
       (do
         (clear-grace-token! stream-id)
-        (swap! streams update stream-id assoc :abandoned? false :buffer [] :channel channel :send! send! :grace-task nil)
+        (when previous
+          (unbind-channel! previous))
+        (swap! streams update stream-id assoc :abandoned? false :buffer [] :channel channel :send! send!)
         (bind-channel! channel stream-id)
+        (send-frame! send! {:type "attach-ack" :stream-id stream-id :grace-ms (grace-ms stream)})
         (doseq [frame buffer]
           (send-frame! send! frame))
         (when exited?
-          (swap! streams dissoc stream-id)))
+          (remove-stream! stream-id nil)))
       (send-error! send! (str "unknown stream-id: " stream-id)))))
 
 (defn -send-stdin! [stream-id data]
@@ -353,12 +400,11 @@
     (-send-stdin! stream-id data)))
 
 (defn- close-stdin! [channel]
-  (when-let [stream-id (stream-id-for-channel channel)]
-    (when-let [stdin-queue (:stdin-queue (stream-state stream-id))]
-      (try
+  (locking streams
+    (when-let [stream-id (stream-id-for-channel channel)]
+      (when-let [stdin-queue (:stdin-queue (stream-state stream-id))]
         (close-stdin-queue! stdin-queue)
-        (catch Exception _))
-      (swap! streams update stream-id dissoc :stdin-queue))))
+        (swap! streams update stream-id dissoc :stdin-queue)))))
 
 (defn receive-line!
   "Handle one client JSON frame on `channel`. `send!` is invoked with wire maps."
@@ -389,5 +435,12 @@
                  (vals @streams))))
 
 (defn disconnect! [channel]
-  (when-let [stream-id (stream-id-for-channel channel)]
-    (disconnect-stream! stream-id)))
+  (let [{:keys [timer cancelled]} (locking streams
+                                    (when-let [id (stream-id-for-channel channel)]
+                                      (when-let [stream (stream-state id)]
+                                        (when (identical? channel (:channel stream))
+                                          (disconnect-stream! id stream)))))]
+    (when timer
+      (apply schedule-grace-expiry! timer))
+    (doseq [stream cancelled]
+      (cancel-execution! stream))))

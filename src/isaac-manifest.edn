@@ -1,5 +1,5 @@
 {:id          :isaac.cli-server
- :version     "0.3.1"
+ :version     "0.4.0"
  :factory     isaac.foundation.module.protocol/module
  :description "Remote CLI server: a /cli WebSocket endpoint that runs hosted commands in-process and pipes command IO back. See PROTOCOL.md."
  :handbook    "isaac/cli_server/handbook.md"
@@ -9,7 +9,11 @@
   {:schema {:type :map
             :description "Remote CLI execution settings"
             :schema {:timeout-ms {:type :int
-                                  :description "Wall-clock timeout for hosted commands; omit for no timeout"}}}}}
+                                  :description "Wall-clock timeout for hosted commands; omit for no timeout"}
+                     :grace-ms   {:type :int
+                                  :description "How long a hosted command outlives a dropped socket, waiting for a reattach; default 30000"}
+                     :max-detached {:type :int
+                                    :description "Most dropped-socket commands held at once; past it the oldest is cancelled; default 32"}}}}}
 
  ;; HTTP route contributed via the :isaac.http/route berth, exactly like /acp.
  ;; The handler authenticates at the upgrade, then runs the main CLI dispatch

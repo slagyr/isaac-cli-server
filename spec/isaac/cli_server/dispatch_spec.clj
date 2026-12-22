@@ -68,7 +68,7 @@
                   sut/*stream-id-factory* (constantly "stream-hosted")]
           (start! channel ["hosted-print"] #(swap! sent conj %)))
         (helper/await-condition #(exited? @sent) 5000))
-      (should= {:type "start-ack" :stream-id "stream-hosted"} (first @sent))
+      (should= {:type "start-ack" :stream-id "stream-hosted" :grace-ms 30000} (first @sent))
       (should= "hello hosted\n" (stdout-text @sent))
       (should= 0 (:code (last @sent)))))
 
@@ -175,6 +175,69 @@
       (should= "second\n" (stdout-text @sent-2))
       (should= "first\n" (stdout-text @sent-1))
       (should= 0 (:code (last @sent-2)))))
+
+  (it "acks an attach to a live stream that has printed nothing, before any replayed frame"
+    (let [sent-1    (atom [])
+          sent-2    (atom [])
+          channel-1 (Object.)
+          channel-2 (Object.)
+          started   (promise)
+          gate      (promise)]
+      (registry/register! {:name "silent-then-line"
+                           :run-fn (fn [_]
+                                     (deliver started true)
+                                     (deref gate 5000 nil)
+                                     (println "later")
+                                     0)})
+      (nexus/-with-nexus {:root "/srv/isaac"}
+        (binding [sut/*server-root*       "/srv/isaac"
+                  sut/*stream-id-factory* (constantly "stream-1")
+                  sut/*grace-period-ms*   5000]
+          (start! channel-1 ["silent-then-line"] #(swap! sent-1 conj %))
+          (deref started 5000 nil)
+          (sut/disconnect! channel-1)
+          (sut/receive-line! channel-2
+                             (json/generate-string {:type "attach" :stream-id "stream-1"})
+                             #(swap! sent-2 conj %))
+          (should= [{:type "attach-ack" :stream-id "stream-1" :grace-ms 5000}] @sent-2)
+          (deliver gate true))
+        (helper/await-condition #(exited? @sent-2) 5000))
+      (should= {:type "attach-ack" :stream-id "stream-1" :grace-ms 5000} (first @sent-2))
+      (should= "later\n" (stdout-text @sent-2))))
+
+  (it "sends the attach-ack before the frames it replays"
+    (let [sent-2    (atom [])
+          channel-1 (Object.)
+          channel-2 (Object.)
+          started   (promise)
+          detached  (promise)
+          printed   (promise)
+          gate      (promise)]
+      (registry/register! {:name "line-while-detached"
+                           :run-fn (fn [_]
+                                     (deliver started true)
+                                     (deref detached 5000 nil)
+                                     (println "buffered")
+                                     (flush)
+                                     (deliver printed true)
+                                     (deref gate 5000 nil)
+                                     0)})
+      (nexus/-with-nexus {:root "/srv/isaac"}
+        (binding [sut/*server-root*       "/srv/isaac"
+                  sut/*stream-id-factory* (constantly "stream-1")
+                  sut/*grace-period-ms*   5000]
+          (start! channel-1 ["line-while-detached"] (fn [_]))
+          (deref started 5000 nil)
+          (sut/disconnect! channel-1)
+          (deliver detached true)
+          (deref printed 5000 nil)
+          (sut/receive-line! channel-2
+                             (json/generate-string {:type "attach" :stream-id "stream-1"})
+                             #(swap! sent-2 conj %))
+          (deliver gate true))
+        (helper/await-condition #(exited? @sent-2) 5000))
+      (should= ["attach-ack" "stdout" "exit"] (dedupe (map :type @sent-2)))
+      (should= "buffered\n" (stdout-text @sent-2))))
 
   (it "logs command start and finish with argv, stream id, exit code, and duration"
     (let [sent    (atom [])

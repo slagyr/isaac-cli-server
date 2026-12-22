@@ -26,13 +26,14 @@ server spawns nothing: the wire is the only boundary.
 client                                   server
   │  ── upgrade (Authorization: Bearer …) ──▶  auth; accept or 401
   │  ── {"type":"start","argv":[…],"stdout-tty":true} ─▶  dispatch <argv…> on a server thread
-  │  ◀── {"type":"start-ack","stream-id":"…"}  resumable stream id
+  │  ◀── {"type":"start-ack","stream-id":"…","grace-ms":30000}
   │  ◀── {"type":"stdout","data":"…"} ──────  (0..N, streamed as produced)
   │  ◀── {"type":"stderr","data":"…"} ──────  (0..N, streamed, separate)
   │  ── {"type":"stdin","data":"…"} ───────▶  (0..N, interactive)
   │  ── {"type":"stdin-close"} ────────────▶  EOF to the command's stdin
   │  ── socket drops ───────────────────────▶  server keeps the command for grace window
-  │  ── {"type":"attach","stream-id":"…"} ─▶  replay buffered frames; resume live stream
+  │  ── {"type":"attach","stream-id":"…"} ─▶
+  │  ◀── {"type":"attach-ack","stream-id":"…","grace-ms":30000}  then replay and resume
   │  ◀── {"type":"exit","code":N} ──────────  terminal; server closes socket
 ```
 
@@ -59,9 +60,23 @@ client                                   server
 
 ### Server → Client
 
-- **start-ack**: `{"type":"start-ack","stream-id":"abc123"}`
+- **start-ack**: `{"type":"start-ack","stream-id":"abc123","grace-ms":30000}`
   - Sent once per started command.
   - `stream-id` is stable across reconnects for that command's lifetime.
+  - `grace-ms` is the grace window the server will hold this command for after
+    a drop (`:cli-server :grace-ms`, default 30000). Clients can use it to
+    choose their reconnect retry cadence. A client that sees no `grace-ms`
+    (an older server) should assume 2000.
+- **attach-ack**: `{"type":"attach-ack","stream-id":"abc123","grace-ms":30000}`
+  - Sent first on a successful `attach`, before any replayed frame, even when
+    the buffer is empty. A client can treat the stream as reattached at once
+    instead of waiting for the command's next output. Clients that predate it
+    ignore it (it is neither stdout nor stderr).
+  - `grace-ms` is the grace window in force at the reattach, read from live
+    config like the one in `start-ack`. A client replaces its retry window with
+    it, so a hot-reloaded `:cli-server :grace-ms` reaches a command that is
+    already running at its next reattach. A client that sees no `grace-ms`
+    here (an older server) keeps the window it already has.
 - **stdout**: `{"type":"stdout","data":"<base64>"}`
 - **stderr**: `{"type":"stderr","data":"<base64>"}` (kept distinct from stdout)
 - **exit** (terminal): `{"type":"exit","code":N}` — the command's exit code.
@@ -100,14 +115,18 @@ persist lock — one writer, no second process racing the files it is mid-turn o
 
 - The socket stays **full-duplex open** until the command exits — long-lived
   commands (acp, chat) stream both directions for the whole session.
-- When the socket drops after `start`, the server **does not immediately cancel**
-  the command. It starts a **grace window** timer.
+- When the socket drops after `start`, the server starts a **grace window**
+  timer (`:cli-server :grace-ms`, default 30000, read when the socket drops).
+  Zero cancels at once; negative values are treated as zero.
 - While detached, the server buffers `stdout`, `stderr`, and terminal `exit`
   frames for that `stream-id`.
-- If the client reattaches before grace expiry, the server replays buffered
+- On successful reattach, the server sends `attach-ack`, replays buffered
   frames exactly once, then resumes live delivery on the new socket.
 - If grace expires first, the server cancels the command — running its shutdown
   hooks — and drops the buffer.
+- `:cli-server :max-detached` (default 32) caps the number of running detached
+  commands. On disconnect, excess commands are cancelled oldest detach first
+  (`:reason :detached-limit`). Attached commands do not count.
 - A server restart drops every live stream. A reattach for a `stream-id` the
   server no longer knows gets `{"type":"error"}` (`unknown stream-id`) and the
   proxy exits; the client reconnects with a fresh `start`.

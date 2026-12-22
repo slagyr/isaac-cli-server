@@ -169,21 +169,29 @@ above (`77`) and the stale-basis refusal below (`75`).
 
 **What it is.** When the client's socket drops while a command is still
 running, the server does not cancel it immediately. It keeps the command
-alive for a short grace window (2 seconds by default), buffering its
+alive for a grace window (30 seconds by default), buffering its
 `stdout`/`stderr`/terminal `exit` frames rather than delivering them. If
 the client reconnects and sends `attach` with the previously-issued
-`stream-id` before the window elapses, the server replays every buffered
-frame exactly once and then resumes live delivery on the new socket. If
+`stream-id` before the window elapses, the server sends `attach-ack`, replays
+every buffered frame exactly once, and resumes live delivery on the new socket. If
 the window elapses first, the command is cancelled — its shutdown hooks
 run — and the buffer is dropped; a later `attach` for that `stream-id`
 gets a terminal `{"type":"error"}` frame, and the client has to `start` a
 fresh command. A server restart drops every live stream the same way,
 immediately, for all of them at once.
 
-**How to change it.** Not exposed as config today — the grace period is
-fixed in code, not a `config:` path `[verify: worth a config key if
-operators need a longer window for flaky reconnects — flagging for
-Micah rather than assuming]`.
+**How to change it.** `config set cli-server.grace-ms 10000` (milliseconds;
+`config unset cli-server.grace-ms` goes back to 30000). It hot-reloads and
+is read when a socket drops, so it applies to commands already running.
+`0` cancels a command as soon as its socket drops; negative values are treated
+as zero. The server advertises the current window in `start-ack` and
+`attach-ack`, so compatible clients can update their retry window without
+restarting the command.
+
+Use `config set cli-server.max-detached 32` to cap the number of running
+detached commands (`config:cli-server.max-detached`, default 32). When a drop
+puts the server over the cap, it cancels the oldest detached commands first
+and logs `:reason :detached-limit`. Attached commands do not count.
 
 **How to verify.** Disconnect mid-command and reattach within the
 window; the reattached client should receive the buffered output.
@@ -195,11 +203,11 @@ naturally while nobody was attached to see it.
 ### Troubleshooting
 
 - **A reattach gets `{"type":"error","message":"unknown stream-id: …"}"`.**
-  The grace window already elapsed (or the server restarted) — start a
-  fresh command; there's nothing left to resume.
+  The grace window elapsed, the cap evicted the stream, or the server restarted.
+  Start a fresh command; there's nothing left to resume.
 - **A long-running interactive command drops on a flaky connection.**
-  Reattach quickly. The window is short by design; once it fires, the
-  command is gone for good.
+  Reattach before the grace window expires. Once it expires, the command
+  cannot be resumed.
 
 ## Stale module basis: mutating commands wait for a restart
 
